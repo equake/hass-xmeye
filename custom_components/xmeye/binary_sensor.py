@@ -9,7 +9,7 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntity,
     BinarySensorEntityDescription,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -82,6 +82,7 @@ async def async_setup_entry(
         for desc in _SENSOR_TYPES
     ])
 
+    @callback
     def _on_new_channel(channel: int) -> None:
         async_add_entities([
             XMEyeBinarySensor(coordinator, channel, desc)

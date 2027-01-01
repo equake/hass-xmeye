@@ -325,6 +325,7 @@ async def async_setup_entry(
         cam for ch in sorted(coordinator.connected_channels) for cam in _cameras(ch)
     ])
 
+    @callback
     def _on_new_channel(channel: int) -> None:
         async_add_entities(_cameras(channel))
 
@@ -401,6 +402,11 @@ class XMEyeCamera(XMEyeEntity, Camera):
         # Locks prevent concurrent probes if HA calls us before the background task finishes.
         self._snapshot_lock = asyncio.Lock()
         self._stream_lock = asyncio.Lock()
+        # Startup probe task; cancelled on entity removal so it cannot touch
+        # go2rtc or coordinator state after the entity is gone.
+        self._probe_task: asyncio.Task | None = None
+        self._removed = False
+        self._streaming_stopped = False
 
     @property
     def _channel_title(self) -> str:
@@ -441,13 +447,25 @@ class XMEyeCamera(XMEyeEntity, Camera):
     # ------------------------------------------------------------------
 
     async def async_added_to_hass(self) -> None:
+        # HA re-adds this same object after an entity_id rename.
+        self._removed = False
         await super().async_added_to_hass()
-        self.hass.async_create_background_task(
+        self._probe_task = self.hass.async_create_background_task(
             self._probe_urls(),
             name=f"xmeye_probe_{self._attr_unique_id}",
         )
 
     async def async_will_remove_from_hass(self) -> None:
+        self._removed = True
+        if self._probe_task is not None:
+            self._probe_task.cancel()
+            try:
+                await self._probe_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                _LOGGER.debug("Probe for ch%d had failed", self._channel + 1, exc_info=True)
+            self._probe_task = None
         await super().async_will_remove_from_hass()
         await self._drop_go2rtc_stream()
 
@@ -482,7 +500,20 @@ class XMEyeCamera(XMEyeEntity, Camera):
         if private != self._was_private:
             self._was_private = private
             self.hass.async_create_task(self.async_refresh_providers())
+        if self._coordinator.auth_failed and not self._streaming_stopped:
+            self._streaming_stopped = True
+            self.hass.async_create_task(self._stop_streaming())
         super()._handle_update()
+
+    async def _stop_streaming(self) -> None:
+        """Stop live streams that would keep redialling with rejected credentials."""
+        await self._drop_go2rtc_stream()
+        if self.stream is not None:
+            stream, self.stream = self.stream, None
+            # stop() leaves the worker running while preloading is enabled.
+            stream.dynamic_stream_settings.preload_stream = False
+            await stream.stop()
+        await self.async_refresh_providers()
 
     async def _probe_urls(self) -> None:
         """Probe snapshot and RTSP URLs concurrently at startup, then
@@ -493,7 +524,11 @@ class XMEyeCamera(XMEyeEntity, Camera):
             self._find_snapshot_path(session, auth),
             self._find_stream_url(),
         )
+        if self._removed or self._coordinator.auth_failed:
+            return
         await self._maybe_register_go2rtc()
+        if self._removed:
+            return
         # HA decided whether to attach a WebRTC provider back in
         # async_internal_added_to_hass, before any of the above had run, and
         # it only re-evaluates on its own when a provider registers or the
@@ -559,6 +594,8 @@ class XMEyeCamera(XMEyeEntity, Camera):
         method sits on the hot path (every WebRTC offer, every snapshot) and
         must not issue HTTP just to discover it has nothing to do.
         """
+        if self._removed or self._coordinator.auth_failed:
+            return False
         options = self._coordinator.entry.options
         if not options.get(CONF_TRANSCODE_H265, DEFAULT_TRANSCODE_H265):
             return False
@@ -578,6 +615,15 @@ class XMEyeCamera(XMEyeEntity, Camera):
                 _LOGGER.debug(
                     "ch%d go2rtc registration raised", self._channel + 1, exc_info=True
                 )
+        if self._removed or self._coordinator.auth_failed:
+            # Registration raced with entity removal or a credential rejection:
+            # undo it so no orphan stream stays behind in go2rtc.
+            if ok and client is not None:
+                try:
+                    await client.unregister_stream(identifier)
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug("go2rtc unregister failed for %s", identifier)
+            return False
         if ok:
             self._go2rtc_stream_name = identifier
         # Keep the device-wide advisory in step: go2rtc coming or going flips
@@ -612,6 +658,8 @@ class XMEyeCamera(XMEyeEntity, Camera):
             if self._snapshot_path is not None:
                 return
             for path_tpl in _SNAPSHOT_PATHS:
+                if self._coordinator.auth_failed:
+                    return
                 url = f"http://{self._host}" + self._resolve_path(path_tpl)
                 try:
                     async with session.get(url, auth=auth, timeout=_SNAPSHOT_TIMEOUT) as resp:
@@ -690,6 +738,8 @@ class XMEyeCamera(XMEyeEntity, Camera):
             rank = {CODEC_H264: 0, CODEC_H265: 1, CODEC_UNKNOWN: 2}
 
             for url, stream_idx in self._stream_url_candidates():
+                if self._coordinator.auth_failed:
+                    return
                 sdp, codec = await _rtsp_probe(
                     url, self._host, self._username, self._password
                 )
@@ -728,7 +778,10 @@ class XMEyeCamera(XMEyeEntity, Camera):
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
         """Return a JPEG snapshot, discovering the URL if not yet cached."""
-        if self._channel in self._coordinator.private_channels:
+        if (
+            self._coordinator.auth_failed
+            or self._channel in self._coordinator.private_channels
+        ):
             return None
         session = async_get_clientsession(self.hass)
         auth = aiohttp.BasicAuth(self._username, sofia_hash(self._password))
@@ -736,7 +789,7 @@ class XMEyeCamera(XMEyeEntity, Camera):
         if self._snapshot_path is None:
             await self._find_snapshot_path(session, auth)
 
-        if self._snapshot_path is None:
+        if self._snapshot_path is None or self._coordinator.auth_failed:
             return None
 
         url = f"http://{self._host}" + self._resolve_path(self._snapshot_path)
@@ -782,8 +835,14 @@ class XMEyeCamera(XMEyeEntity, Camera):
         before deciding whether to overwrite the stream, so re-asserting our
         two producers here means the state is already correct by the time it
         looks — and self-heals if anything ever replaced it.
+
+        None once credentials were rejected, so no consumer keeps dialling
+        the device with them; reauthentication reloads the entry.
         """
-        if self._channel in self._coordinator.private_channels:
+        if (
+            self._coordinator.auth_failed
+            or self._channel in self._coordinator.private_channels
+        ):
             return None
         url = self._stream_url or self._default_stream_url()
         if self._codec == CODEC_H265:

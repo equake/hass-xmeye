@@ -13,6 +13,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_PORT, CONF_USERNAME
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
@@ -47,6 +48,10 @@ _LOGGER = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 _CHANNEL_RECHECK_INTERVAL = timedelta(minutes=5)
+
+# How long platform setup waits for the first login's data fetches so entities
+# register a complete DeviceInfo (serial/firmware/model) in the device registry.
+_INITIAL_DATA_TIMEOUT = 5.0
 
 # Event types whose Stop is debounced. Discrete/physical events are excluded.
 _DEBOUNCED_EVENTS = {"MotionDetect", "CrossLineDetection", "PEAAlarm"}
@@ -115,7 +120,14 @@ class XMEyeCoordinator:
 
         self._listeners: list[Callable[[], None]] = []
         self._task: asyncio.Task | None = None
+        # Set when the device rejects our credentials. Nothing may contact the
+        # device again until the entry is reloaded: repeated bad logins can
+        # lock the account on the DVR.
+        self.auth_failed = False
+        self._setting_up = False
         self._command_lock = asyncio.Lock()
+        # Set once the first connection attempt fetched its data or failed.
+        self._initial_data_ready = asyncio.Event()
         self._unsub_refresh: Callable[[], None] | None = None
         self._unsub_channel_check: Callable[[], None] | None = None
         # Pending debounce timers: (channel, event_type) → unsub callable
@@ -138,16 +150,40 @@ class XMEyeCoordinator:
     # ------------------------------------------------------------------
 
     async def async_setup(self) -> None:
-        # Probe HTTP snapshot to determine which channels have cameras.
-        # Runs before async_forward_entry_setups() so platforms can use
-        # connected_channels to create only the relevant entities.
-        await self._detect_connected_channels()
-
+        # A login rejection during setup is reported via ConfigEntryAuthFailed
+        # below, which already starts the reauth flow.
+        self._setting_up = True
+        # Log in first: the HTTP channel probe below sends the credentials once
+        # per channel, which must not happen if the device rejects them.
         self._task = self.hass.async_create_background_task(
             self._connection_loop(),
             name=f"xmeye_{self.entry.entry_id}",
             eager_start=True,
         )
+        # Platform setup runs right after this returns and snapshots the
+        # coordinator's caches into the device registry and entity layout.
+        # Waiting briefly for the first login's fetches avoids creating the
+        # device without serial/firmware on slower links. Offline devices fall
+        # through once the first attempt fails or the timeout expires; later
+        # fetches sync the registry.
+        try:
+            async with asyncio.timeout(_INITIAL_DATA_TIMEOUT):
+                await self._initial_data_ready.wait()
+        except TimeoutError:
+            _LOGGER.debug(
+                "Initial data not ready for %s after %.0fs — continuing setup",
+                self.entry.data[CONF_HOST],
+                _INITIAL_DATA_TIMEOUT,
+            )
+        if not self.auth_failed:
+            # Runs before async_forward_entry_setups() so platforms can use
+            # connected_channels to create only the relevant entities.
+            await self._detect_connected_channels()
+        if self.auth_failed:
+            await self.async_shutdown()
+            raise ConfigEntryAuthFailed(
+                f"Credentials rejected by {self.entry.data[CONF_HOST]}"
+            )
         interval = int(self.entry.options.get(
             CONF_STORAGE_REFRESH_INTERVAL, DEFAULT_STORAGE_REFRESH_INTERVAL
         ))
@@ -162,23 +198,48 @@ class XMEyeCoordinator:
             self._async_recheck_channels,
             _CHANNEL_RECHECK_INTERVAL,
         )
+        self._setting_up = False
 
-    async def async_shutdown(self) -> None:
-        for unsub in self._clear_unsubs.values():
-            unsub()
-        self._clear_unsubs.clear()
+    def _cancel_periodic_tasks(self) -> None:
         if self._unsub_channel_check:
             self._unsub_channel_check()
             self._unsub_channel_check = None
         if self._unsub_refresh:
             self._unsub_refresh()
             self._unsub_refresh = None
+
+    @callback
+    def _handle_auth_failure(self, err: XMEyeAuthError) -> None:
+        """Stop all traffic to the device and ask the user for new credentials."""
+        if self.auth_failed:
+            return
+        self.auth_failed = True
+        _LOGGER.error(
+            "Authentication failed for %s - not retrying until reauthenticated: %s",
+            self.entry.data[CONF_HOST],
+            err,
+        )
+        self._cancel_periodic_tasks()
+        if self._task is not None and self._task is not asyncio.current_task():
+            self._task.cancel()
+        self.connected = False
+        self._notify_listeners()
+        if not self._setting_up:
+            self.entry.async_start_reauth(self.hass)
+
+    async def async_shutdown(self) -> None:
+        for unsub in self._clear_unsubs.values():
+            unsub()
+        self._clear_unsubs.clear()
+        self._cancel_periodic_tasks()
         if self._task:
             self._task.cancel()
             try:
                 await self._task
             except asyncio.CancelledError:
                 pass
+            except Exception:
+                _LOGGER.debug("Connection task had failed", exc_info=True)
             self._task = None
         if self.go2rtc_client is not None:
             await self.go2rtc_client.close()
@@ -216,11 +277,16 @@ class XMEyeCoordinator:
         return _remove
 
     def _notify_listeners(self) -> None:
-        for cb in self._listeners:
+        # Copy: a listener may add entities, which register listeners of their own.
+        for cb in list(self._listeners):
             try:
                 cb()
             except Exception:
                 _LOGGER.exception("Error in listener callback")
+
+    def notify_listeners(self) -> None:
+        """Notify entities after an out-of-band state change (e.g. privacy restore)."""
+        self._notify_listeners()
 
     # ------------------------------------------------------------------
     # Command execution (short-lived secondary connection)
@@ -232,6 +298,7 @@ class XMEyeCoordinator:
         """Open a short-lived authenticated connection, run fn(client), close.
 
         Serialised by _command_lock so concurrent callers queue up safely.
+        Raises XMEyeAuthError without connecting once credentials were rejected.
         """
         host = self.entry.data[CONF_HOST]
         port = self.entry.data[CONF_PORT]
@@ -239,8 +306,15 @@ class XMEyeCoordinator:
         password = self.entry.data[CONF_PASSWORD]
 
         async with self._command_lock:
-            async with XMEyeClient(host, port, username, password) as client:
-                return await fn(client)
+            # Checked under the lock so queued callers see an earlier rejection.
+            if self.auth_failed:
+                raise XMEyeAuthError("Credentials rejected; reauthentication required")
+            try:
+                async with XMEyeClient(host, port, username, password) as client:
+                    return await fn(client)
+            except XMEyeAuthError as err:
+                self._handle_auth_failure(err)
+                raise
 
     # ------------------------------------------------------------------
     # Config helpers (used by switch.py)
@@ -260,10 +334,6 @@ class XMEyeCoordinator:
     # ------------------------------------------------------------------
     # Per-channel controls (detection / recording / privacy)
     # ------------------------------------------------------------------
-
-    async def async_refresh_controls(self) -> None:
-        """Populate the control caches via a short-lived connection (used at setup)."""
-        await self.async_run_command(self._fetch_controls)
 
     async def _fetch_controls(self, client: XMEyeClient) -> None:
         """Fetch detection/recording state + capabilities (on the persistent socket).
@@ -384,6 +454,8 @@ class XMEyeCoordinator:
         channel: int,
     ) -> bool:
         """Return True if a real JPEG frame is served for this channel."""
+        if self.auth_failed:
+            return False
         ch1 = channel + 1
         url = (
             f"http://{host}/webcapture.jpg"
@@ -416,7 +488,8 @@ class XMEyeCoordinator:
 
         found = {ch for ch, ok in enumerate(results) if ok is True}
         if found:
-            self.connected_channels = found
+            # Merge: alarm events may already have confirmed other channels.
+            self.connected_channels |= found
             _LOGGER.debug(
                 "Connected channels on %s: %s",
                 host,
@@ -433,7 +506,9 @@ class XMEyeCoordinator:
 
     async def _async_recheck_channels(self, _now: object = None) -> None:
         """Periodically probe channels not yet confirmed, dispatch signal for new ones."""
-        unchecked = set(range(self.channel_count)) - self.connected_channels
+        if self.auth_failed:
+            return
+        unchecked = sorted(set(range(self.channel_count)) - self.connected_channels)
         if not unchecked:
             return
 
@@ -447,8 +522,12 @@ class XMEyeCoordinator:
                 return_exceptions=True,
             )
 
-        for ch, ok in zip(sorted(unchecked), results, strict=False):
-            if ok is True:
+        if self.auth_failed:
+            return
+        for ch, ok in zip(unchecked, results, strict=False):
+            # An alarm event may have confirmed this channel while the HTTP
+            # probes were in flight; only announce genuinely new channels.
+            if ok is True and ch not in self.connected_channels:
                 self.connected_channels.add(ch)
                 _LOGGER.debug("New camera detected on channel %d", ch + 1)
                 async_dispatcher_send(
@@ -565,12 +644,9 @@ class XMEyeCoordinator:
             except asyncio.CancelledError:
                 raise
             except XMEyeAuthError as err:
-                _LOGGER.error(
-                    "Authentication failed for %s - check credentials: %s",
-                    self.entry.data[CONF_HOST],
-                    err,
-                )
-                raise ConfigEntryAuthFailed(str(err)) from err
+                self._handle_auth_failure(err)
+                self._initial_data_ready.set()
+                return
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning(
                     "XMEye connection lost for %s: %s - retrying in %ds",
@@ -578,6 +654,8 @@ class XMEyeCoordinator:
                     err,
                     RECONNECT_DELAY,
                 )
+
+            self._initial_data_ready.set()
 
             if self.connected:
                 _LOGGER.warning(
@@ -606,13 +684,18 @@ class XMEyeCoordinator:
                 self.device_type = login_info.device_type
 
             # Fetch device info and storage before entering the alarm loop
-            await self._fetch_device_info_direct(client)
-            await self._fetch_storage(client)
-            await self._fetch_channel_titles_direct(client)
             try:
-                await self._fetch_controls(client)
-            except Exception:
-                _LOGGER.debug("Could not fetch per-channel controls", exc_info=True)
+                await self._fetch_device_info_direct(client)
+                await self._fetch_storage(client)
+                await self._fetch_channel_titles_direct(client)
+                try:
+                    await self._fetch_controls(client)
+                except Exception:
+                    _LOGGER.debug("Could not fetch per-channel controls", exc_info=True)
+            finally:
+                # Release platform setup even if a fetch raised; a later
+                # reconnect syncs whatever is missing.
+                self._initial_data_ready.set()
 
             if not self.connected:
                 _LOGGER.info(
@@ -669,20 +752,59 @@ class XMEyeCoordinator:
             return  # keep any previously cached values on transient failure
 
         # Model: hardware code + configured name, e.g. "NBD80X16S-KL (LocalHost)".
+        # A transient SystemInfo failure leaves only MachineName ("LocalHost");
+        # keep the previously known hardware-qualified model in that case.
+        previous = self.device_info_cache
         hardware = info.get("HardWare")
         machine = general.get("MachineName")
-        if hardware and machine:
-            model = f"{hardware} ({machine})"
+        if hardware:
+            model = f"{hardware} ({machine})" if machine else hardware
+        elif machine and not previous.get("model"):
+            model = machine
         else:
-            model = hardware or machine or self.device_type
+            model = previous.get("model") or self.device_type
 
+        # Merge per field: never wipe a known value when only one query worked
+        # (e.g. SystemInfo timed out but General answered, or vice versa).
+        firmware = (
+            info.get("SoftWareVersion") or info.get("Version")
+            or general.get("Firmware") or general.get("Version")
+            or previous.get("firmware")
+        )
+        serial = (
+            info.get("SerialNo") or info.get("Serial")
+            or general.get("SerialNo") or general.get("Serial")
+            or previous.get("serial")
+        )
         self.device_info_cache = {
-            "firmware": (info.get("SoftWareVersion") or info.get("Version")
-                         or general.get("Firmware") or general.get("Version")),
-            "serial": (info.get("SerialNo") or info.get("Serial")
-                       or general.get("SerialNo") or general.get("Serial")),
+            "firmware": firmware,
+            "serial": serial,
             "model": model,
         }
+        self._sync_device_registry()
+
+    def _sync_device_registry(self) -> None:
+        """Push a later device_info_cache update into HA's device registry.
+
+        Entities only write DeviceInfo when they are added; a fetch that
+        succeeds after setup (slow device, reconnect, device offline at boot)
+        would otherwise never reach the device page.
+        """
+        registry = dr.async_get(self.hass)
+        device = registry.async_get_device(
+            identifiers={(DOMAIN, self.entry.entry_id)}
+        )
+        if device is None:
+            return
+        changes: dict[str, str] = {}
+        if model := self.device_info_cache.get("model"):
+            changes["model"] = model
+        if firmware := self.device_info_cache.get("firmware"):
+            changes["sw_version"] = firmware
+        if serial := self.device_info_cache.get("serial"):
+            changes["serial_number"] = serial
+        if changes:
+            registry.async_update_device(device.id, **changes)
 
     async def _fetch_channel_titles_direct(self, client: XMEyeClient) -> None:
         """Fetch channel titles (cmd 1048) using the already-logged-in alarm client."""

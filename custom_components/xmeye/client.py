@@ -37,6 +37,7 @@ _SOFIA_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 _CONNECT_TIMEOUT = 10.0
 _RECV_TIMEOUT = 60.0
+_LOGIN_TIMEOUT = 10.0
 
 
 def sofia_hash(password: str) -> str:
@@ -99,8 +100,13 @@ class XMEyeClient:
                 self._reader = None
 
     async def __aenter__(self) -> XMEyeClient:
-        await self.connect()
-        await self.login()
+        try:
+            await self.connect()
+            await self.login()
+        except BaseException:
+            # __aexit__ does not run when __aenter__ raises.
+            await self.close()
+            raise
         return self
 
     async def __aexit__(self, *exc: object) -> None:
@@ -114,7 +120,7 @@ class XMEyeClient:
             "UserName": self._username,
         }
         await self._send(MSG_LOGIN, body)
-        _, resp = await self._recv()
+        _, resp = await asyncio.wait_for(self._recv(), timeout=_LOGIN_TIMEOUT)
 
         ret = resp.get("Ret", 0)
         if ret not in RET_OK:
@@ -140,15 +146,15 @@ class XMEyeClient:
         return self._login_info
 
     async def subscribe_alarms(self) -> None:
-        """Send alarm subscription request (cmd 1500)."""
+        """Send alarm subscription request (cmd 1500).
+
+        The ACK is deliberately not awaited: some devices do not answer at all
+        and others may push a 1504 alarm before/without the ACK. Consuming the
+        next packet here could swallow a real alarm event; read_events() skips
+        any non-1504 packet (including the ACK) instead.
+        """
         body = {"Name": "", "SessionID": f"0x{self._session_id:08X}"}
         await self._send(MSG_ALARM_SUBSCRIBE, body)
-        try:
-            _, resp = await asyncio.wait_for(self._recv(), timeout=5.0)
-            _LOGGER.debug("Alarm subscribe response: %s", resp)
-        except TimeoutError:
-            # Some devices do not acknowledge the subscription
-            _LOGGER.debug("No alarm subscribe response (device may still push events)")
 
     async def keepalive(self) -> None:
         """Send a keepalive packet to maintain the session."""
@@ -290,6 +296,9 @@ class XMEyeClient:
                 raise ConnectionError("Connection closed by device") from exc
 
             if msg_id != MSG_ALARM_NOTIFY:
+                _LOGGER.debug(
+                    "Ignoring non-alarm packet: cmd=%d Ret=%s", msg_id, body.get("Ret")
+                )
                 continue
 
             # Body: {"Name": "AlarmInfo", "AlarmInfo": {...}, "SessionID": "0x..."}
