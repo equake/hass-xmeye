@@ -22,3 +22,12 @@ jobs:
           python-version: "3.12"
       - run: pip install ruff
       - run: ruff check custom_components/
+
+  hacs:
+    name: HACS Action
+    runs-on: ubuntu-latest
+    steps:
+      - name: HACS Action
+        uses: hacs/action@main
+        with:
+          category: integration
