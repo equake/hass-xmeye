@@ -37,6 +37,7 @@ _SOFIA_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 _CONNECT_TIMEOUT = 10.0
 _RECV_TIMEOUT = 60.0
+_LOGIN_TIMEOUT = 10.0
 
 
 def sofia_hash(password: str) -> str:
@@ -99,8 +100,13 @@ class XMEyeClient:
                 self._reader = None
 
     async def __aenter__(self) -> XMEyeClient:
-        await self.connect()
-        await self.login()
+        try:
+            await self.connect()
+            await self.login()
+        except BaseException:
+            # __aexit__ does not run when __aenter__ raises.
+            await self.close()
+            raise
         return self
 
     async def __aexit__(self, *exc: object) -> None:
@@ -114,7 +120,7 @@ class XMEyeClient:
             "UserName": self._username,
         }
         await self._send(MSG_LOGIN, body)
-        _, resp = await self._recv()
+        _, resp = await asyncio.wait_for(self._recv(), timeout=_LOGIN_TIMEOUT)
 
         ret = resp.get("Ret", 0)
         if ret not in RET_OK:
@@ -290,6 +296,9 @@ class XMEyeClient:
                 raise ConnectionError("Connection closed by device") from exc
 
             if msg_id != MSG_ALARM_NOTIFY:
+                _LOGGER.debug(
+                    "Ignoring non-alarm packet: cmd=%d Ret=%s", msg_id, body.get("Ret")
+                )
                 continue
 
             # Body: {"Name": "AlarmInfo", "AlarmInfo": {...}, "SessionID": "0x..."}

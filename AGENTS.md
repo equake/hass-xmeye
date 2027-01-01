@@ -28,6 +28,9 @@ Branch off `main` (`fix/...`, `feat/...`), commit there, push, and open a PR wit
 
 - **Persistent connection**: login → subscribe_alarms → read_events (alarm loop)
 - **Command connections**: short-lived per-call via `async_run_command(fn)`, serialized by `_command_lock`
+- **Rejected credentials are never retried**: any failed login sets `coordinator.auth_failed` and
+  starts reauth. Every path that sends credentials (DVRIP, HTTP, RTSP, go2rtc) must check it first;
+  only reloading the entry clears it
 - **Config entry**: `type XMEyeConfigEntry = ConfigEntry[XMEyeCoordinator]`
 - All platforms: use `entry.runtime_data`, never `hass.data`
 

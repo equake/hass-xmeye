@@ -7,10 +7,10 @@ from dataclasses import dataclass
 
 from homeassistant.components.switch import SwitchEntity, SwitchEntityDescription
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.helpers.restore_state import RestoredExtraData, RestoreEntity
 
 from . import XMEyeConfigEntry
 from .const import SIGNAL_NEW_CHANNEL
@@ -48,17 +48,14 @@ _PRIVACY = XMEyeSwitchDescription(
 )
 
 
-def _switches_for_channel(
+def _descriptions_for_channel(
     coordinator: XMEyeCoordinator, channel: int
-) -> list[XMEyeSwitch]:
-    out = [
-        XMEyeSwitch(coordinator, channel, desc)
-        for desc in _DETECT_SWITCHES
-        if coordinator.detect_supported(desc.kind, channel)
+) -> list[XMEyeSwitchDescription]:
+    return [
+        *(d for d in _DETECT_SWITCHES if coordinator.detect_supported(d.kind, channel)),
+        _RECORDING,
+        _PRIVACY,
     ]
-    out.append(XMEyeSwitch(coordinator, channel, _RECORDING))
-    out.append(XMEyeSwitch(coordinator, channel, _PRIVACY))
-    return out
 
 
 async def async_setup_entry(
@@ -67,19 +64,26 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     coordinator: XMEyeCoordinator = entry.runtime_data
-    # Detection switches are capability-gated from the control caches, which
-    # the coordinator populates during initial setup (before platforms load).
-    entities: list[XMEyeSwitch] = []
-    for ch in sorted(coordinator.connected_channels):
-        entities.extend(_switches_for_channel(coordinator, ch))
-    async_add_entities(entities)
+    added: set[tuple[int, str]] = set()
 
-    def _on_new_channel(channel: int) -> None:
-        async_add_entities(_switches_for_channel(coordinator, channel))
+    @callback
+    def _add_missing(_channel: int | None = None) -> None:
+        # Detection switches are gated on capabilities the device reports after
+        # login, which for a slow or offline device happens after this setup.
+        new: list[XMEyeSwitch] = []
+        for ch in sorted(coordinator.connected_channels):
+            for desc in _descriptions_for_channel(coordinator, ch):
+                if (ch, desc.key) not in added:
+                    added.add((ch, desc.key))
+                    new.append(XMEyeSwitch(coordinator, ch, desc))
+        if new:
+            async_add_entities(new)
 
+    _add_missing()
+    entry.async_on_unload(coordinator.async_add_listener(_add_missing))
     entry.async_on_unload(
         async_dispatcher_connect(
-            hass, SIGNAL_NEW_CHANNEL.format(entry.entry_id), _on_new_channel
+            hass, SIGNAL_NEW_CHANNEL.format(entry.entry_id), _add_missing
         )
     )
 
@@ -143,13 +147,25 @@ class XMEyeSwitch(XMEyeEntity, SwitchEntity, RestoreEntity):
                 self._description.key, self._channel + 1, on, err,
             )
 
+    @property
+    def extra_restore_state_data(self) -> RestoredExtraData | None:
+        # The state alone is not enough: it is "unavailable" when the device is
+        # offline at shutdown, which would silently end privacy mode.
+        if self._description.kind != "privacy":
+            return None
+        return RestoredExtraData({"private": bool(self.is_on)})
+
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         # Privacy is HA-side state — restore it across restarts so the camera stays
         # hidden (the device already persists ClosedRecord on its own).
         if self._description.kind == "privacy":
-            last = await self.async_get_last_state()
-            if last is not None and last.state == "on":
+            if (extra := await self.async_get_last_extra_data()) is not None:
+                private = extra.as_dict().get("private") is True
+            else:
+                last = await self.async_get_last_state()
+                private = last is not None and last.state == "on"
+            if private:
                 self._coordinator.private_channels.add(self._channel)
                 # Camera entities were initialized before this restore ran;
                 # refresh them so availability/WebRTC providers follow privacy.
