@@ -132,6 +132,20 @@
       }
     }
   },
+  "exceptions": {
+    "command_failed": {
+      "message": "命令执行失败：{error}"
+    },
+    "command_forbidden": {
+      "message": "设备不允许此用户更改 {name}。"
+    },
+    "command_ignored": {
+      "message": "设备已接受对 {name} 的更改，但未生效。"
+    },
+    "command_refused": {
+      "message": "设备拒绝了 {name}（代码 {code}）。"
+    }
+  },
   "issues": {
     "h265_no_go2rtc": {
       "description": "{host} 的通道 {channels} 只以 H.265/HEVC 推流，且 go2rtc 不可访问，因此 Home Assistant 无法转码。实时画面只能在支持 HEVC 的客户端上观看（macOS 的 Safari、安装了 HEVC 扩展的 Windows Edge、手机 App）；在 Linux 的 Chrome、Chromium 或 Firefox 上，你看到的将是静态图片而非实时视频。\n\n请启用内置的 go2rtc——它随 `configuration.yaml` 中的 `default_config` 一起提供——然后重启 Home Assistant。之后本集成会自行注册该流，go2rtc 会按需把 H.265 转换为 H.264。\n\n或者，在录像机的编码设置中把这些通道改为 H.264（XMEye 或 DVR 菜单 → Encode → Compression），这样完全不需要转码。请注意，在画质相当的前提下，H.264 每分钟占用的磁盘空间比 H.265 多约 40–100%（画面运动剧烈时接近两倍）；如果你录像到磁盘，请预留额外空间。",

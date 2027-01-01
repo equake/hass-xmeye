@@ -334,6 +334,7 @@ This hash is also used as the password in RTSP and HTTP Basic Auth requests to t
 | 1040 | → device | ConfigSet (write a named configuration block) |
 | 1042 | → device | ConfigGet (read a named configuration block) |
 | 1400 | → device | PTZ control (OPPTZControl) |
+| 1450 | → device | Device actions such as reboot (OPMachine) |
 | 1500 | → device | Subscribe to alarm events |
 | 1504 | ← device | Alarm notification (pushed by device) |
 
@@ -352,7 +353,7 @@ Client                         Device (Sofia firmware)
   │◀── AlarmNotify (1504) ───────│  ← {"Event":"MotionDetect","Channel":0,"Status":"Start"}
   │◀── AlarmNotify (1504) ───────│  ← {"Event":"MotionDetect","Channel":0,"Status":"Stop"}
   │                               │
-  │─── Keepalive (1006) ─────────▶│  [every AliveInterval seconds]
+  │─── Keepalive (1006) ─────────▶│  [every half AliveInterval]
   │◀── KeepaliveReply (1007) ────│
 ```
 

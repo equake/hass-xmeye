@@ -9,7 +9,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import XMEyeConfigEntry
 from .coordinator import XMEyeCoordinator
-from .entity import XMEyeEntity
+from .entity import XMEyeEntity, async_translate_errors
 
 
 async def async_setup_entry(
@@ -33,4 +33,6 @@ class XMEyeRebootButton(XMEyeEntity, ButtonEntity):
         self._attr_unique_id = f"{coordinator.entry.entry_id}_reboot"
 
     async def async_press(self) -> None:
-        await self._coordinator.async_run_command(lambda c: c.reboot())
+        await async_translate_errors(
+            self._coordinator.async_run_command(lambda c: c.reboot())
+        )

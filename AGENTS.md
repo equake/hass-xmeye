@@ -66,12 +66,13 @@ def sofia_hash(password: str) -> str:
 | 1000 | 1001 | `login` | — | Login (MD5 / sofia_hash) |
 | 1006 | 1007 | `keepalive` | `KeepAlive` | Keep session alive |
 | 1020 | 1021 | `system_info` | `SystemInfo` / `StorageInfo` / `WorkState` | Runtime info (see below) |
-| 1040 | 1041 | `config_set` / `reboot` | block name / `OPMachine` | Write config / reboot |
+| 1040 | 1041 | `config_set` | block name | Write config |
 | 1042 | 1043 | `config_get` | `General`, `Detect.*`, `Record` | Read config blocks |
 | 1048 | 1049 | `channel_title` | `ChannelTitle` | Channel names |
 | 1360 | 1361 | `ability_get` | `SystemFunction` | Capability flags (NOT a 1042 block → 607) |
 | 1400 | — | `ptz_control` | `OPPTZControl` | PTZ (often un-ACKed) |
-| 1500 | — | `subscribe_alarms` | `""` | Subscribe to alarm push |
+| 1450 | 1451 | `reboot` | `OPMachine` | Reboot |
+| 1500 | 1501 | `subscribe_alarms` | `""` | Subscribe to alarm push |
 | 1504 | — | (push) | `AlarmInfo` | Alarm event notification |
 
 **ConfigGet (1042) vs SystemInfo (1020) — important**: 1042 is only for *config* blocks. Runtime
@@ -109,7 +110,12 @@ returns **`Ret=607`**. Use `client.system_info(name)` (cmd 1020) instead.
   `stream_info` are keyed by `(channel, stream)`.
 
 **Response codes** (`Ret`): `100`/`515` = OK (`RET_OK`); `607` = wrong command channel for that
-`Name` (e.g. 1042 asked for runtime info); `101`/`106`/`203` = auth failure (`RET_AUTH_FAIL`).
+`Name` (e.g. 1042 asked for runtime info); `101`/`106`/`203` = auth failure (`RET_AUTH_FAIL`);
+`107` = not permitted; `602`/`603` = saved, needs a restart.
+
+**Requests**: always go through `client._request`, which waits for the request id + 1 and closes the
+connection on timeout. Config writes go through `coordinator._write_config`, which reads the value
+back: some devices answer OK and ignore the change.
 
 ## Adding Platforms/Entities
 
@@ -123,6 +129,14 @@ returns **`Ret=607`**. Use `client.system_info(name)` (cmd 1020) instead.
 pip install ruff
 ruff check custom_components/
 ```
+
+## Tests
+
+```bash
+pip install -r requirements_test.txt
+pytest
+```
+`tests/fake_device.py` is a fake DVRIP device with its own framing.
 
 ## Manual Testing
 

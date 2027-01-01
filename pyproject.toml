@@ -8,3 +8,7 @@ ignore = ["E501", "ASYNC109"]
 
 [tool.ruff.lint.isort]
 combine-as-imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

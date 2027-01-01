@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
 
 from homeassistant.components.switch import SwitchEntity, SwitchEntityDescription
@@ -15,9 +14,7 @@ from homeassistant.helpers.restore_state import RestoredExtraData, RestoreEntity
 from . import XMEyeConfigEntry
 from .const import SIGNAL_NEW_CHANNEL
 from .coordinator import XMEyeCoordinator
-from .entity import XMEyeEntity
-
-_LOGGER = logging.getLogger(__name__)
+from .entity import XMEyeEntity, async_translate_errors
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -134,18 +131,13 @@ class XMEyeSwitch(XMEyeEntity, SwitchEntity, RestoreEntity):
 
     async def _apply(self, on: bool) -> None:
         kind = self._description.kind
-        try:
-            if kind == "privacy":
-                await self._coordinator.async_set_privacy(self._channel, on)
-            elif kind == "recording":
-                await self._coordinator.async_set_recording_on(self._channel, on)
-            else:
-                await self._coordinator.async_set_detect_enabled(kind, self._channel, on)
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.error(
-                "Failed to set %s ch%d to %s: %s",
-                self._description.key, self._channel + 1, on, err,
-            )
+        if kind == "privacy":
+            action = self._coordinator.async_set_privacy(self._channel, on)
+        elif kind == "recording":
+            action = self._coordinator.async_set_recording_on(self._channel, on)
+        else:
+            action = self._coordinator.async_set_detect_enabled(kind, self._channel, on)
+        await async_translate_errors(action)
 
     @property
     def extra_restore_state_data(self) -> RestoredExtraData | None:

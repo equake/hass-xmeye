@@ -1,0 +1,8 @@
+pytest-homeassistant-custom-component==0.13.375
+# What the camera, stream, go2rtc and bluetooth components of that Home Assistant
+# version pin: keep in step with its package_constraints.txt.
+PyTurboJPEG==1.8.3
+av==19.0.2  # 19.0.0, as pinned there, was withdrawn
+go2rtc-client==0.4.0
+habluetooth==7.1.2
+numpy==2.3.2

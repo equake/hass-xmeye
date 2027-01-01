@@ -132,6 +132,20 @@
       }
     }
   },
+  "exceptions": {
+    "command_failed": {
+      "message": "Komut başarısız oldu: {error}"
+    },
+    "command_forbidden": {
+      "message": "Cihaz, bu kullanıcının {name} ayarını değiştirmesine izin vermiyor."
+    },
+    "command_ignored": {
+      "message": "Cihaz {name} değişikliğini kabul etti ancak uygulamadı."
+    },
+    "command_refused": {
+      "message": "Cihaz {name} isteğini reddetti (kod {code})."
+    }
+  },
   "issues": {
     "h265_no_go2rtc": {
       "description": "{host} cihazının {channels} kanalları yalnızca H.265/HEVC yayınlıyor ve go2rtc'ye erişilemiyor, bu yüzden Home Assistant dönüştürme yapamıyor. Canlı görüntü yalnızca HEVC destekleyen istemcilerde çalışır (macOS'ta Safari, HEVC uzantılarıyla Windows'ta Edge, mobil uygulamalar); Linux'ta Chrome, Chromium veya Firefox canlı video yerine sabit bir görüntü gösterir.\n\nDahili go2rtc'yi etkinleştirin — `configuration.yaml` içindeki `default_config` ile birlikte gelir — ve Home Assistant'ı yeniden başlatın. Entegrasyon yayını kendisi kaydeder ve go2rtc, istendiğinde H.265'i H.264'e dönüştürür.\n\nAlternatif olarak bu kanalları kaydedicinin kodlama ayarlarından H.264'e alın (XMEye veya DVR menüsü → Encode → Compression); böylece hiçbir dönüştürmeye gerek kalmaz. Benzer kalitede H.264'ün dakika başına H.265'ten yaklaşık %40–100 daha fazla disk alanı kullandığını unutmayın (hareketin yoğun olduğu sahnelerde neredeyse iki katı); diske kayıt yapıyorsanız ek alanı hesaba katın.",
