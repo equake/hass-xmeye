@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
+from functools import partial
 from typing import Any, TypeVar
 
 import aiohttp
@@ -18,7 +19,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 
-from .client import AlarmEvent, XMEyeAuthError, XMEyeClient
+from .client import AlarmEvent, XMEyeAuthError, XMEyeClient, XMEyeCommandError
 from .const import (
     CONF_CHANNEL_COUNT,
     CONF_DEVICE_TYPE,
@@ -52,6 +53,9 @@ _CHANNEL_RECHECK_INTERVAL = timedelta(minutes=5)
 # How long platform setup waits for the first login's data fetches so entities
 # register a complete DeviceInfo (serial/firmware/model) in the device registry.
 _INITIAL_DATA_TIMEOUT = 5.0
+
+# Some firmwares take a moment to report a changed setting.
+_RECHECK_DELAY = 1.0
 
 # Event types whose Stop is debounced. Discrete/physical events are excluded.
 _DEBOUNCED_EVENTS = {"MotionDetect", "CrossLineDetection", "PEAAlarm"}
@@ -222,15 +226,25 @@ class XMEyeCoordinator:
         self._cancel_periodic_tasks()
         if self._task is not None and self._task is not asyncio.current_task():
             self._task.cancel()
-        self.connected = False
-        self._notify_listeners()
+        self._mark_disconnected()
         if not self._setting_up:
             self.entry.async_start_reauth(self.hass)
 
-    async def async_shutdown(self) -> None:
+    def _cancel_clear_timers(self) -> None:
         for unsub in self._clear_unsubs.values():
             unsub()
         self._clear_unsubs.clear()
+
+    @callback
+    def _mark_disconnected(self) -> None:
+        """Forget alarm states too: their Stop may be lost with the connection."""
+        self.connected = False
+        self._cancel_clear_timers()
+        self.states.clear()
+        self._notify_listeners()
+
+    async def async_shutdown(self) -> None:
+        self._cancel_clear_timers()
         self._cancel_periodic_tasks()
         if self._task:
             self._task.cancel()
@@ -335,21 +349,46 @@ class XMEyeCoordinator:
     # Per-channel controls (detection / recording / privacy)
     # ------------------------------------------------------------------
 
-    async def _fetch_controls(self, client: XMEyeClient) -> None:
-        """Fetch detection/recording state + capabilities (on the persistent socket).
-
-        Reads the per-kind Detect sub-lists and the Record list (small), plus the
-        SystemFunction capability flags (cmd 1360). Cached for the switch entities.
-        """
+    async def _fetch_system_function(self, client: XMEyeClient) -> None:
         self.system_function = await client.ability_get(CONF_NAME_SYSFUNCTION)
-        detect: dict[str, list] = {}
-        for _kind, (subkey, _cap) in DETECT_KINDS.items():
-            ret, val = await client.config_get_raw(f"{CONF_NAME_DETECT}.{subkey}")
-            if ret in RET_OK and isinstance(val, list):
-                detect[subkey] = val
-        self.detect_cache = detect
+
+    async def _fetch_detect(self, client: XMEyeClient, subkey: str) -> None:
+        """Cache one Detect sub-list (the whole Detect block is ~155 KB)."""
+        ret, val = await client.config_get_raw(f"{CONF_NAME_DETECT}.{subkey}")
+        if ret in RET_OK and isinstance(val, list):
+            self.detect_cache[subkey] = val
+        else:
+            self.detect_cache.pop(subkey, None)
+
+    async def _fetch_record(self, client: XMEyeClient) -> None:
         rec = await client.config_get(CONF_NAME_RECORD)
         self.record_cache = rec if isinstance(rec, list) else []
+
+    async def _write_config(
+        self,
+        client: XMEyeClient,
+        name: str,
+        value: object,
+        applied: Callable[[object], bool],
+    ) -> None:
+        """Write a config block and read it back until ``applied`` accepts it.
+
+        Some devices answer that a change was made and ignore it.
+        """
+        if await client.config_set(name, value):
+            _LOGGER.warning(
+                "%s was saved on %s but only takes effect after a restart",
+                name,
+                self.entry.data[CONF_HOST],
+            )
+            return
+        for attempt in range(3):
+            if attempt:
+                await asyncio.sleep(_RECHECK_DELAY)
+            ret, now = await client.config_get_raw(name)
+            if ret in RET_OK and applied(now):
+                return
+        raise XMEyeCommandError(name)
 
     def detect_supported(self, kind: str, channel: int) -> bool:
         """True if this detection kind is usable for the channel on this device."""
@@ -386,13 +425,21 @@ class XMEyeCoordinator:
         async def _set(client: XMEyeClient) -> None:
             ret, cfg = await client.config_get_raw(name)
             if ret not in RET_OK or not isinstance(cfg, dict):
-                _LOGGER.warning("Could not read %s (Ret=%s)", name, ret)
-                return
-            cfg["Enable"] = enabled
-            await client.config_set(name, cfg)
-            self.detect_cache.setdefault(subkey, [])
-            if channel < len(self.detect_cache[subkey]):
-                self.detect_cache[subkey][channel]["Enable"] = enabled
+                raise XMEyeCommandError(name, ret)
+            # Written back in the type the firmware uses: some have 0/1.
+            cfg["Enable"] = (
+                int(enabled) if type(cfg.get("Enable")) is int else enabled
+            )
+            await self._write_config(
+                client,
+                name,
+                cfg,
+                lambda now: isinstance(now, dict)
+                and bool(now.get("Enable")) == enabled,
+            )
+            block = self.detect_cache.get(subkey, [])
+            if channel < len(block) and isinstance(block[channel], dict):
+                block[channel]["Enable"] = enabled
 
         await self.async_run_command(_set)
         self._notify_listeners()
@@ -409,12 +456,22 @@ class XMEyeCoordinator:
     async def async_set_record_mode(self, channel: int, mode: str) -> None:
         """Set RecordMode for one channel (GET the Record list, change one, SET)."""
         async def _set(client: XMEyeClient) -> None:
-            rec = await client.config_get(CONF_NAME_RECORD)
-            if not isinstance(rec, list) or channel >= len(rec):
-                _LOGGER.warning("Could not read Record config for ch%d", channel + 1)
-                return
+            def mode_of(value: object) -> str | None:
+                if (
+                    isinstance(value, list)
+                    and channel < len(value)
+                    and isinstance(value[channel], dict)
+                ):
+                    return value[channel].get("RecordMode")
+                return None
+
+            ret, rec = await client.config_get_raw(CONF_NAME_RECORD)
+            if ret not in RET_OK or mode_of(rec) is None:
+                raise XMEyeCommandError(CONF_NAME_RECORD, ret)
             rec[channel]["RecordMode"] = mode
-            await client.config_set(CONF_NAME_RECORD, rec)
+            await self._write_config(
+                client, CONF_NAME_RECORD, rec, lambda now: mode_of(now) == mode
+            )
             self.record_cache = rec
 
         await self.async_run_command(_set)
@@ -423,23 +480,24 @@ class XMEyeCoordinator:
     async def async_set_recording_on(self, channel: int, on: bool) -> None:
         """Recording switch: ON restores the remembered mode, OFF closes recording."""
         if on:
-            mode = self._record_restore.pop(channel, RECORD_MODE_SCHEDULE)
-        else:
-            current = self.record_mode(channel)
-            if current and current != RECORD_MODE_OFF:
-                self._record_restore[channel] = current
-            mode = RECORD_MODE_OFF
-        await self.async_set_record_mode(channel, mode)
+            mode = self._record_restore.get(channel, RECORD_MODE_SCHEDULE)
+            await self.async_set_record_mode(channel, mode)
+            self._record_restore.pop(channel, None)
+            return
+        current = self.record_mode(channel)
+        await self.async_set_record_mode(channel, RECORD_MODE_OFF)
+        if current and current != RECORD_MODE_OFF:
+            self._record_restore[channel] = current
 
     async def async_set_privacy(self, channel: int, private: bool) -> None:
         """HA-side privacy: stop recording + hide the camera entity (no device encode lever)."""
         if private:
             self.private_channels.add(channel)
-            await self.async_set_recording_on(channel, False)
         else:
             self.private_channels.discard(channel)
-            await self.async_set_recording_on(channel, True)
+        # The camera is hidden or shown even if the recording cannot be changed.
         self._notify_listeners()
+        await self.async_set_recording_on(channel, not private)
 
     # ------------------------------------------------------------------
     # Channel detection (which slots have a camera connected)
@@ -662,8 +720,7 @@ class XMEyeCoordinator:
                     "Disconnected from XMEye device %s",
                     self.entry.data[CONF_HOST],
                 )
-                self.connected = False
-                self._notify_listeners()
+                self._mark_disconnected()
 
             await asyncio.sleep(RECONNECT_DELAY)
 
@@ -685,13 +742,7 @@ class XMEyeCoordinator:
 
             # Fetch device info and storage before entering the alarm loop
             try:
-                await self._fetch_device_info_direct(client)
-                await self._fetch_storage(client)
-                await self._fetch_channel_titles_direct(client)
-                try:
-                    await self._fetch_controls(client)
-                except Exception:
-                    _LOGGER.debug("Could not fetch per-channel controls", exc_info=True)
+                await self._fetch_initial_data(client)
             finally:
                 # Release platform setup even if a fetch raised; a later
                 # reconnect syncs whatever is missing.
@@ -724,30 +775,58 @@ class XMEyeCoordinator:
         finally:
             await client.close()
 
-    async def _fetch_device_info_direct(self, client: XMEyeClient) -> None:
-        """Populate device_info_cache using the already-logged-in alarm client.
+    async def _fetch_initial_data(self, client: XMEyeClient) -> None:
+        """Read everything the entities need, one request at a time.
+
+        All of it is optional. Some firmwares hang up on, or never answer, a name
+        they do not know: the next request then needs a new connection.
+        """
+        info: dict[str, Any] = {}
+        general: dict[str, Any] = {}
+
+        async def _system_info(client: XMEyeClient) -> None:
+            raw = await client.system_info("SystemInfo")
+            if isinstance(raw, dict):
+                info.update(raw)
+
+        async def _general(client: XMEyeClient) -> None:
+            # Nested: top-level keys are sub-sections (AdaptEncode, AutoLogin, …);
+            # the device name lives inside the inner "General" sub-section.
+            raw = await client.config_get(CONF_NAME_GENERAL)
+            if isinstance(raw, dict):
+                general.update(raw)
+                if isinstance(inner := raw.get("General"), dict):
+                    general.update(inner)
+
+        async def _fetch(request: Callable[[XMEyeClient], Awaitable[None]]) -> None:
+            try:
+                await request(client)
+            except (OSError, TimeoutError) as err:
+                _LOGGER.debug("Optional request failed, reconnecting: %r", err)
+                await client.close()
+                await client.connect()
+                await client.login()
+            except Exception:
+                _LOGGER.debug("Could not use an optional reply", exc_info=True)
+
+        await _fetch(_system_info)
+        await _fetch(_general)
+        self._update_device_info(info, general)
+        await _fetch(self._fetch_storage)
+        await _fetch(self._fetch_channel_titles)
+        await _fetch(self._fetch_system_function)
+        for subkey, _cap in DETECT_KINDS.values():
+            await _fetch(partial(self._fetch_detect, subkey=subkey))
+        await _fetch(self._fetch_record)
+
+    def _update_device_info(
+        self, info: dict[str, Any], general: dict[str, Any]
+    ) -> None:
+        """Populate device_info_cache.
 
         Firmware/serial/hardware live in SystemInfo (cmd 1020), NOT in the General
         config (cmd 1042) — General only carries the friendly device name (MachineName).
         """
-        info: dict = {}
-        try:
-            raw_info = await client.system_info("SystemInfo")
-            if isinstance(raw_info, dict):
-                info = raw_info
-        except Exception:  # noqa: BLE001
-            pass
-
-        # The "General" config is nested: top-level keys are sub-sections (AdaptEncode,
-        # AutoLogin, …); the device name lives inside the inner "General" sub-section.
-        general: dict = {}
-        try:
-            raw = await client.config_get(CONF_NAME_GENERAL)
-            if isinstance(raw, dict):
-                general = {**raw, **(raw.get("General") or {})}
-        except Exception:  # noqa: BLE001
-            pass
-
         if not info and not general:
             return  # keep any previously cached values on transient failure
 
@@ -806,12 +885,9 @@ class XMEyeCoordinator:
         if changes:
             registry.async_update_device(device.id, **changes)
 
-    async def _fetch_channel_titles_direct(self, client: XMEyeClient) -> None:
+    async def _fetch_channel_titles(self, client: XMEyeClient) -> None:
         """Fetch channel titles (cmd 1048) using the already-logged-in alarm client."""
-        try:
-            titles = await client.channel_title()
-        except Exception:  # noqa: BLE001
-            return
+        titles = await client.channel_title()
         if titles:
             self.channel_titles = titles
             _LOGGER.debug("Channel titles: %s", titles)
@@ -861,7 +937,8 @@ class XMEyeCoordinator:
                 self._notify_listeners()
 
     async def _keepalive_loop(self, client: XMEyeClient, interval: int) -> None:
-        effective_interval = max(10, interval - 5)
+        # Margin against the device's own deadline.
+        effective_interval = interval / 2
         try:
             while True:
                 await asyncio.sleep(effective_interval)

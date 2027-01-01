@@ -19,9 +19,12 @@ from .const import (
     MSG_CONFIG_SET,
     MSG_KEEPALIVE,
     MSG_LOGIN,
+    MSG_MACHINE,
     MSG_PTZ_CONTROL,
     MSG_SYSTEM_INFO,
+    RET_FORBIDDEN,
     RET_OK,
+    RET_RESTART_REQUIRED,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -36,8 +39,18 @@ _REQ_BYTE = 0x00  # second byte for requests
 _SOFIA_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 _CONNECT_TIMEOUT = 10.0
-_RECV_TIMEOUT = 60.0
 _LOGIN_TIMEOUT = 10.0
+_REPLY_TIMEOUT = 10.0
+_PTZ_ACK_TIMEOUT = 2.0
+_REBOOT_TIMEOUT = 3.0
+# The device answers every keepalive, so a quiet alarm connection is a dead one.
+_MIN_SILENCE = 60.0
+
+# The largest legitimate body seen is a ~155 KB Detect block.
+_MAX_BODY = 4 * 1024 * 1024
+_MAX_CHANNELS = 256
+_MAX_KEEPALIVE = 300
+_MAX_EVENT_NAME = 64
 
 
 def sofia_hash(password: str) -> str:
@@ -65,6 +78,68 @@ class AlarmEvent:
 
 class XMEyeAuthError(Exception):
     """Raised when login credentials are rejected."""
+
+
+class XMEyeProtocolError(ConnectionError):
+    """Raised when the device sends something that makes no sense."""
+
+
+class XMEyeCommandError(Exception):
+    """Raised when the device refuses a command, or accepts it without effect."""
+
+    def __init__(self, name: str, ret: object = None) -> None:
+        self.name = name
+        self.ret = ret
+        super().__init__(
+            f"{name} had no effect" if ret is None else f"{name} refused, Ret={ret}"
+        )
+
+    @property
+    def ignored(self) -> bool:
+        return self.ret is None
+
+    @property
+    def forbidden(self) -> bool:
+        return self.ret == RET_FORBIDDEN
+
+
+def _field(body: dict, name: str) -> object:
+    """Read a login field; some firmwares append a space to the key names."""
+    value = body.get(name)
+    return body.get(f"{name} ") if value is None else value
+
+
+def _positive(value: object, default: int, maximum: int) -> int:
+    if isinstance(value, int) and value > 0:
+        return min(value, maximum)
+    return default
+
+
+def parse_alarm(body: dict, channel_count: int) -> AlarmEvent | None:
+    """Parse an AlarmInfo push, or None if it makes no sense.
+
+    Body: {"Name": "AlarmInfo", "AlarmInfo": {...}, "SessionID": "0x..."}
+    """
+    data = body.get(str(body.get("Name") or "AlarmInfo"))
+    if not isinstance(data, dict):
+        return None
+    event_type = data.get("Event")
+    if not isinstance(event_type, str):
+        return None
+    event_type = "".join(c for c in event_type if c.isprintable()).strip()
+    channel = data.get("Channel", 0)
+    if (
+        not event_type
+        or not isinstance(channel, int)
+        or not 0 <= channel < channel_count
+    ):
+        return None
+    status = data.get("Status") or data.get("State") or "Start"
+    return AlarmEvent(
+        channel=channel,
+        event_type=event_type[:_MAX_EVENT_NAME],
+        active=str(status).strip().lower() != "stop",
+    )
 
 
 class XMEyeClient:
@@ -119,29 +194,32 @@ class XMEyeClient:
             "PassWord": sofia_hash(self._password),
             "UserName": self._username,
         }
-        await self._send(MSG_LOGIN, body)
-        _, resp = await asyncio.wait_for(self._recv(), timeout=_LOGIN_TIMEOUT)
+        resp = await self._request(MSG_LOGIN, body, timeout=_LOGIN_TIMEOUT)
 
-        ret = resp.get("Ret", 0)
-        if ret not in RET_OK:
+        # Only an explicit refusal counts as one: credentials are never retried
+        # after it, so a garbled reply must stay an ordinary connection error.
+        ret = resp.get("Ret")
+        if isinstance(ret, int) and ret not in RET_OK:
             raise XMEyeAuthError(f"Login rejected, code={ret}")
+        try:
+            self._session_id = int(str(_field(resp, "SessionID")), 16)
+        except ValueError as err:
+            raise XMEyeProtocolError("Malformed login reply") from err
 
-        self._session_id = int(resp["SessionID"], 16)
-
-        # Some devices include a trailing space in the key name (firmware quirk)
-        device_type = (resp.get("DeviceType") or resp.get("DeviceType ") or "XMEye").strip()
-
+        device_type = str(_field(resp, "DeviceType") or "XMEye").strip()
+        self._login_info = LoginInfo(
+            session_id=self._session_id,
+            channel_count=_positive(_field(resp, "ChannelNum"), 1, _MAX_CHANNELS),
+            device_type=device_type,
+            keepalive_interval=_positive(
+                _field(resp, "AliveInterval"), 20, _MAX_KEEPALIVE
+            ),
+        )
         _LOGGER.debug(
             "Logged in: session=0x%08X channels=%d device=%s",
             self._session_id,
-            resp.get("ChannelNum", 1),
+            self._login_info.channel_count,
             device_type,
-        )
-        self._login_info = LoginInfo(
-            session_id=self._session_id,
-            channel_count=int(resp.get("ChannelNum", 1)),
-            device_type=device_type,
-            keepalive_interval=int(resp.get("AliveInterval", 20)),
         )
         return self._login_info
 
@@ -164,8 +242,7 @@ class XMEyeClient:
     async def config_get(self, name: str) -> dict:
         """Fetch a named config block via cmd 1042. Returns the inner dict or {} on failure."""
         body = {"Name": name, "SessionID": f"0x{self._session_id:08X}"}
-        await self._send(MSG_CONFIG_GET, body)
-        _, resp = await asyncio.wait_for(self._recv(), timeout=10.0)
+        resp = await self._request(MSG_CONFIG_GET, body)
         ret = resp.get("Ret", 0)
         if ret not in RET_OK:
             _LOGGER.debug("config_get(%s) failed, Ret=%s", name, ret)
@@ -179,8 +256,7 @@ class XMEyeClient:
         Ret=607. Returns the inner value for ``name`` (a dict or a list) or {} on failure.
         """
         body = {"Name": name, "SessionID": f"0x{self._session_id:08X}"}
-        await self._send(MSG_SYSTEM_INFO, body)
-        _, resp = await asyncio.wait_for(self._recv(), timeout=10.0)
+        resp = await self._request(MSG_SYSTEM_INFO, body)
         ret = resp.get("Ret", 0)
         if ret not in RET_OK:
             _LOGGER.debug("system_info(%s) failed, Ret=%s", name, ret)
@@ -194,8 +270,7 @@ class XMEyeClient:
         returns Ret=607. Returns the inner dict for ``name`` or {} on failure.
         """
         body = {"Name": name, "SessionID": f"0x{self._session_id:08X}"}
-        await self._send(MSG_ABILITY_GET, body)
-        _, resp = await asyncio.wait_for(self._recv(), timeout=10.0)
+        resp = await self._request(MSG_ABILITY_GET, body)
         ret = resp.get("Ret", 0)
         if ret not in RET_OK:
             _LOGGER.debug("ability_get(%s) failed, Ret=%s", name, ret)
@@ -210,15 +285,13 @@ class XMEyeClient:
         returned value is a dict/list and the Ret code matters.
         """
         body = {"Name": name, "SessionID": f"0x{self._session_id:08X}"}
-        await self._send(MSG_CONFIG_GET, body)
-        _, resp = await asyncio.wait_for(self._recv(), timeout=10.0)
+        resp = await self._request(MSG_CONFIG_GET, body)
         return resp.get("Ret", 0), resp.get(name)
 
     async def channel_title(self) -> list[str]:
         """Get channel titles (names) via cmd 1048. Returns list of channel names."""
         body = {"Name": "ChannelTitle", "SessionID": f"0x{self._session_id:08X}"}
-        await self._send(MSG_CHANNEL_TITLE, body)
-        _, resp = await asyncio.wait_for(self._recv(), timeout=10.0)
+        resp = await self._request(MSG_CHANNEL_TITLE, body)
         ret = resp.get("Ret", 0)
         if ret not in RET_OK:
             _LOGGER.debug("channel_title failed, Ret=%s", ret)
@@ -229,14 +302,19 @@ class XMEyeClient:
         return []
 
     async def config_set(self, name: str, value: object) -> bool:
-        """Write a named config block via cmd 1040. Returns True on success."""
+        """Write a named config block via cmd 1040.
+
+        Returns True if it only takes effect after a restart. Raises
+        XMEyeCommandError if the device refuses it.
+        """
         body = {"Name": name, "SessionID": f"0x{self._session_id:08X}", name: value}
-        await self._send(MSG_CONFIG_SET, body)
-        _, resp = await asyncio.wait_for(self._recv(), timeout=10.0)
+        resp = await self._request(MSG_CONFIG_SET, body)
         ret = resp.get("Ret", 0)
+        if ret in RET_RESTART_REQUIRED:
+            return True
         if ret not in RET_OK:
-            _LOGGER.debug("config_set(%s) failed, Ret=%s", name, ret)
-        return ret in RET_OK
+            raise XMEyeCommandError(name, ret)
+        return False
 
     async def ptz_control(
         self, channel: int, command: str, step: int = 5, preset: int = 65535
@@ -263,72 +341,90 @@ class XMEyeClient:
                 },
             },
         }
-        await self._send(MSG_PTZ_CONTROL, body)
         try:
-            await asyncio.wait_for(self._recv(), timeout=2.0)
+            await self._request(MSG_PTZ_CONTROL, body, timeout=_PTZ_ACK_TIMEOUT)
         except TimeoutError:
             pass  # many firmwares do not ACK PTZ commands
 
     async def reboot(self) -> None:
-        """Reboot the device via OPMachine."""
+        """Reboot the device via OPMachine (cmd 1450)."""
         body = {
             "Name": "OPMachine",
             "SessionID": f"0x{self._session_id:08X}",
             "OPMachine": {"Action": "Reboot"},
         }
-        await self._send(MSG_CONFIG_SET, body)
         try:
-            await asyncio.wait_for(self._recv(), timeout=3.0)
-        except TimeoutError:
-            pass  # device may disconnect immediately on reboot
+            resp = await self._request(MSG_MACHINE, body, timeout=_REBOOT_TIMEOUT)
+        except (ConnectionError, TimeoutError):
+            return  # some devices go down before they answer
+        ret = resp.get("Ret", 0)
+        if ret not in RET_OK:
+            raise XMEyeCommandError("OPMachine", ret)
 
     async def read_events(self) -> AsyncIterator[AlarmEvent]:
         """Async generator that yields alarm events from the device.
 
         Runs until the connection is closed or an I/O error occurs.
         """
+        info = self._login_info
+        channel_count = info.channel_count if info else _MAX_CHANNELS
+        silence = max(_MIN_SILENCE, 2.0 * info.keepalive_interval if info else 0)
         while True:
             try:
-                msg_id, body = await asyncio.wait_for(self._recv(), timeout=_RECV_TIMEOUT)
+                msg_id, body = await asyncio.wait_for(self._recv(), timeout=silence)
             except TimeoutError as exc:
                 raise ConnectionError("Receive timeout — connection likely lost") from exc
-            except asyncio.IncompleteReadError as exc:
-                raise ConnectionError("Connection closed by device") from exc
 
+            if msg_id == MSG_ALARM_SUBSCRIBE + 1:
+                ret = body.get("Ret")
+                if isinstance(ret, int) and ret not in RET_OK:
+                    _LOGGER.warning(
+                        "%s refuses to send alarm events (Ret=%s)", self._host, ret
+                    )
+                continue
             if msg_id != MSG_ALARM_NOTIFY:
                 _LOGGER.debug(
                     "Ignoring non-alarm packet: cmd=%d Ret=%s", msg_id, body.get("Ret")
                 )
                 continue
 
-            # Body: {"Name": "AlarmInfo", "AlarmInfo": {...}, "SessionID": "0x..."}
-            name = body.get("Name", "AlarmInfo")
-            data = body.get(name)
-            if not isinstance(data, dict) or not data:
+            event = parse_alarm(body, channel_count)
+            if event is None:
+                _LOGGER.debug("Ignoring an alarm event that makes no sense: %s", body)
                 continue
-
-            channel = int(data.get("Channel", 0))
-            event_type = str(data.get("Event", ""))
-            status = str(data.get("Status", "Stop"))
-
-            if event_type:
-                _LOGGER.debug(
-                    "Alarm event: channel=%d type=%s status=%s",
-                    channel,
-                    event_type,
-                    status,
-                )
-                yield AlarmEvent(
-                    channel=channel,
-                    event_type=event_type,
-                    active=(status == "Start"),
-                )
+            _LOGGER.debug("Alarm event: %s", event)
+            yield event
 
     # ------------------------------------------------------------------
     # Low-level send / receive
     # ------------------------------------------------------------------
 
+    async def _request(
+        self, msg_id: int, body: dict, timeout: float | None = None
+    ) -> dict:
+        """Send a request and return its reply (always the request id + 1).
+
+        Pushes and replies to other messages may be interleaved and are skipped.
+        After a timeout the connection is closed: the late reply would otherwise
+        be taken for the answer to the next request of the same kind.
+        """
+        await self._send(msg_id, body)
+        try:
+            async with asyncio.timeout(timeout or _REPLY_TIMEOUT):
+                while True:
+                    reply_id, reply = await self._recv()
+                    if reply_id == msg_id + 1:
+                        return reply
+                    _LOGGER.debug(
+                        "Ignoring cmd=%d while waiting for %d", reply_id, msg_id + 1
+                    )
+        except TimeoutError:
+            await self.close()
+            raise
+
     async def _send(self, msg_id: int, body: dict) -> None:
+        if self._writer is None:
+            raise ConnectionError("Not connected")
         # Payload: JSON body + newline terminator (device convention)
         payload = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\x0a\x00"
         header = struct.pack(
@@ -345,19 +441,26 @@ class XMEyeClient:
         await self._writer.drain()
 
     async def _recv(self) -> tuple[int, dict]:
-        assert self._reader is not None
-        header_raw = await self._reader.readexactly(_HEADER_SIZE)
-
-        magic, _resp_byte, _sid, _seq, msg_id, length = struct.unpack(_HEADER_FMT, header_raw)
-        if magic != _MAGIC:
-            raise ValueError(f"Unexpected magic byte: {magic:#x}")
-
-        body: dict = {}
-        if length > 0:
+        if self._reader is None:
+            raise ConnectionError("Not connected")
+        try:
+            header_raw = await self._reader.readexactly(_HEADER_SIZE)
+            magic, _resp_byte, _sid, _seq, msg_id, length = struct.unpack(
+                _HEADER_FMT, header_raw
+            )
+            if magic != _MAGIC:
+                raise XMEyeProtocolError(f"Unexpected magic byte: {magic:#x}")
+            if length > _MAX_BODY:
+                raise XMEyeProtocolError(f"Body too large: {length} bytes")
             raw = await self._reader.readexactly(length)
+        except asyncio.IncompleteReadError as exc:
+            raise ConnectionError("Connection closed by device") from exc
+
+        body: object = {}
+        if raw := raw.rstrip(b"\x00\x0a"):
             try:
-                body = json.loads(raw.rstrip(b"\x00\x0a"))
-            except json.JSONDecodeError as exc:
+                body = json.loads(raw.decode("utf-8", "replace"))
+            except ValueError as exc:
                 _LOGGER.debug("Failed to parse JSON body (cmd=%d): %s | raw=%r", msg_id, exc, raw[:120])
 
-        return msg_id, body
+        return msg_id, body if isinstance(body, dict) else {}

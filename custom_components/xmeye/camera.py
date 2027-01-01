@@ -42,7 +42,7 @@ from .const import (
     SIGNAL_NEW_CHANNEL,
 )
 from .coordinator import XMEyeCoordinator
-from .entity import XMEyeEntity
+from .entity import XMEyeEntity, async_translate_errors
 from .go2rtc_client import Go2RTCClient
 
 _LOGGER = logging.getLogger(__name__)
@@ -864,6 +864,8 @@ class XMEyeCamera(XMEyeEntity, Camera):
             ptz_preset = -1 if movement == "stop" else 65535
         step = min(max(speed, 1), 8)
         channel = self._channel
-        await self._coordinator.async_run_command(
-            lambda c: c.ptz_control(channel, command, step, ptz_preset)
+        await async_translate_errors(
+            self._coordinator.async_run_command(
+                lambda c: c.ptz_control(channel, command, step, ptz_preset)
+            )
         )

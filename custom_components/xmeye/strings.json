@@ -115,5 +115,19 @@
       "title": "H.265 on {host}: channels {channels} are being transcoded",
       "description": "Channels {channels} of {host} stream H.265/HEVC. Live view works: go2rtc converts them to H.264 on the fly for browsers that cannot decode HEVC (Chrome, Chromium and Firefox on Linux), while clients that do support HEVC (VLC, the mobile apps, Safari) keep receiving the original stream untouched.\n\nThe conversion costs CPU — one ffmpeg process per viewer without HEVC support. To avoid it, set those channels to H.264 in the recorder's encoding settings (XMEye or the DVR menu → Encode → Compression). This integration never changes that setting for you.\n\nBefore switching: at comparable quality H.264 uses about 40–100% more disk space per minute than H.265 (close to double in high-motion scenes, nearer 15–25% more for low-resolution or mostly static ones). If you record to disk, on the DVR or in Home Assistant, plan for the extra storage or shorten the retention period."
     }
+  },
+  "exceptions": {
+    "command_failed": {
+      "message": "The command failed: {error}"
+    },
+    "command_forbidden": {
+      "message": "The device does not allow this user to change {name}."
+    },
+    "command_ignored": {
+      "message": "The device accepted the change to {name} but did not apply it."
+    },
+    "command_refused": {
+      "message": "The device refused {name} (code {code})."
+    }
   }
 }

@@ -5,8 +5,8 @@
 **Data da última atualização:** 2026-06-15  
 **NVR:** 192.168.16.10 (Sofia/XMEye)  
 **Câmera PTZ:** Canal 5 no app ("Externa"), índice 4 (zero-based)  
-**Credenciais:** admin / ma56ter (sofia_hash = "W6xpk6c9")  
-**Hardware:** NBD80X16S-KL, Serial=429014829f7a90c7  
+**Credenciais:** admin / <senha> (sofia_hash = "<sofia_hash>")  
+**Hardware:** NBD80X16S-KL, Serial=<serial>  
 **Firmware:** V4.03.R11.C638023D, BuildTime=2022-02-17  
 
 ---
@@ -235,7 +235,7 @@ O fluxo do protocolo NOVO seria:
 1. CMD_1413 → CMD_1414 (RSA public key)
 2. Cliente gera AES-128 key aleatória
 3. Cliente cifra AES key com RSA-PKCS1v1.5 → base64 → CommunicateKey
-4. CMD_1000 **plaintext** com CommunicateKey: `{"CommunicateKey":"<base64>","EncryptType":"MD5","PassWord":"W6xpk6c9","UserName":"admin"}`
+4. CMD_1000 **plaintext** com CommunicateKey: `{"CommunicateKey":"<base64>","EncryptType":"MD5","PassWord":"<sofia_hash>","UserName":"admin"}`
 5. NVR decifra CommunicateKey → obtém AES key
 6. CMD_1001: Ret=100
 7. CMD_1400 PTZ **cifrado com AES** (ECB ou CBC, modo a descobrir)
@@ -283,7 +283,7 @@ login_body = {
     "CommunicateKey": communicate_key,
     "EncryptType": "MD5",
     "LoginType": "DVRIP-XmEye",
-    "PassWord": sofia_hash("ma56ter"),  # = "W6xpk6c9"
+    "PassWord": sofia_hash("<senha>"),  # = "<sofia_hash>"
     "UserName": "admin"
 }
 
@@ -376,7 +376,7 @@ def sofia_hash(password: str) -> str:
         val = (raw[i] + raw[i+1]) % len(chars)
         result += chars[val]
     return result
-# sofia_hash("ma56ter") == "W6xpk6c9"
+# sofia_hash("<senha>") == "<sofia_hash>"
 ```
 
 ---

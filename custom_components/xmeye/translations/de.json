@@ -132,6 +132,20 @@
       }
     }
   },
+  "exceptions": {
+    "command_failed": {
+      "message": "Der Befehl ist fehlgeschlagen: {error}"
+    },
+    "command_forbidden": {
+      "message": "Das Gerät erlaubt diesem Benutzer nicht, {name} zu ändern."
+    },
+    "command_ignored": {
+      "message": "Das Gerät hat die Änderung an {name} angenommen, aber nicht übernommen."
+    },
+    "command_refused": {
+      "message": "Das Gerät hat {name} abgelehnt (Code {code})."
+    }
+  },
   "issues": {
     "h265_no_go2rtc": {
       "description": "Die Kanäle {channels} von {host} senden ausschließlich H.265/HEVC und go2rtc ist nicht erreichbar, sodass Home Assistant nicht konvertieren kann. Die Live-Ansicht funktioniert nur in Clients mit HEVC-Unterstützung (Safari unter macOS, Edge unter Windows mit den HEVC-Erweiterungen, die mobilen Apps); unter Linux zeigen Chrome, Chromium und Firefox statt Live-Video nur ein Standbild.\n\nAktivieren Sie das integrierte go2rtc — es ist Teil von `default_config` in der `configuration.yaml` — und starten Sie Home Assistant neu. Die Integration registriert den Stream dann selbst und go2rtc konvertiert H.265 bei Bedarf nach H.264.\n\nAlternativ stellen Sie diese Kanäle in den Encoder-Einstellungen des Rekorders auf H.264 um (XMEye oder DVR-Menü → Encode → Compression), dann ist überhaupt keine Konvertierung nötig. Beachten Sie, dass H.264 bei vergleichbarer Qualität etwa 40–100 % mehr Speicherplatz pro Minute benötigt als H.265 (nahezu das Doppelte bei viel Bewegung); wenn Sie auf Festplatte aufzeichnen, planen Sie den zusätzlichen Speicher ein.",

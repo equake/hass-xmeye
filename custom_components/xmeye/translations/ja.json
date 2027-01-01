@@ -132,6 +132,20 @@
       }
     }
   },
+  "exceptions": {
+    "command_failed": {
+      "message": "コマンドに失敗しました: {error}"
+    },
+    "command_forbidden": {
+      "message": "このユーザーには {name} を変更する権限がありません。"
+    },
+    "command_ignored": {
+      "message": "デバイスは {name} の変更を受け付けましたが、適用しませんでした。"
+    },
+    "command_refused": {
+      "message": "デバイスが {name} を拒否しました (コード {code})。"
+    }
+  },
   "issues": {
     "h265_no_go2rtc": {
       "description": "{host} のチャンネル {channels} は H.265/HEVC でしか配信されず、go2rtc にも接続できないため、Home Assistant は変換できません。ライブ表示は HEVC に対応したクライアントでのみ動作します（macOS の Safari、HEVC 拡張機能を入れた Windows の Edge、モバイルアプリ）。Linux の Chrome、Chromium、Firefox ではライブ映像の代わりに静止画が表示されます。\n\n付属の go2rtc を有効にしてください。`configuration.yaml` の `default_config` に含まれています。有効化後に Home Assistant を再起動すると、統合がストリームを自ら登録し、go2rtc が必要に応じて H.265 を H.264 に変換します。\n\nあるいは、レコーダーのエンコード設定でこれらのチャンネルを H.264 に変更すれば（XMEye または DVR のメニュー → Encode → Compression）、変換自体が不要になります。ただし同等の画質では、H.264 は H.265 より 1 分あたりのディスク使用量が約 40〜100% 増えます（動きの多い場面ではほぼ 2 倍）。ディスクに録画している場合は追加の容量を見込んでください。",

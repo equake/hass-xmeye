@@ -41,6 +41,7 @@ MSG_CHANNEL_TITLE = 1048
 MSG_SYSTEM_INFO = 1020  # SystemInfo/StorageInfo/WorkState query (response: 1021)
 MSG_ABILITY_GET = 1360  # SystemFunction capability query (response: 1361)
 MSG_PTZ_CONTROL = 1400
+MSG_MACHINE = 1450  # OPMachine actions such as Reboot (response: 1451)
 MSG_ALARM_SUBSCRIBE = 1500
 MSG_ALARM_NOTIFY = 1504
 
@@ -74,6 +75,8 @@ UDP_DISCOVERY_PORT = 34569
 # Response codes
 RET_OK = {100, 515}
 RET_AUTH_FAIL = {101, 106, 203}
+RET_FORBIDDEN = 107  # the user may not do it
+RET_RESTART_REQUIRED = {602, 603}  # saved, but only counts after a restart
 
 # Alarm event types (as reported by device)
 EVENT_MOTION = "MotionDetect"

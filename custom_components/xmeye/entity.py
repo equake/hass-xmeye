@@ -2,12 +2,38 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import Entity
 
+from .client import XMEyeAuthError, XMEyeCommandError
+from .const import DOMAIN
 from .coordinator import XMEyeCoordinator
+
+
+async def async_translate_errors(action: Awaitable[None]) -> None:
+    """Await a device command, reporting failures to the user."""
+    try:
+        await action
+    except XMEyeCommandError as err:
+        key = "command_refused"
+        if err.ignored:
+            key = "command_ignored"
+        elif err.forbidden:
+            key = "command_forbidden"
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key=key,
+            translation_placeholders={"name": err.name, "code": str(err.ret)},
+        ) from err
+    except (OSError, TimeoutError, XMEyeAuthError) as err:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="command_failed",
+            translation_placeholders={"error": str(err) or type(err).__name__},
+        ) from err
 
 
 class XMEyeEntity(Entity):
