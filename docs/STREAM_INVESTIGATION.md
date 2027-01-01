@@ -28,13 +28,13 @@ Teste direto com `ffprobe` (TCP) contra a câmera:
 - **main** `channel=5&stream=0.sdp` → **HEVC (H.265) 2880×1616** + áudio PCMA.
 - **sub**  `channel=5&stream=1.sdp` → **HEVC (H.265) 800×448** + áudio PCMA.
 - Autenticação é exigida de verdade: senha errada (plain ou hash) → **401**; vazia → 401.
-- A câmera aceita **tanto a senha em texto puro (`ma56ter`) quanto o `sofia_hash`
-  (`W6xpk6c9`)** — as duas representações da senha correta são válidas. `sofia_hash`
+- A câmera aceita **tanto a senha em texto puro (`<senha>`) quanto o `sofia_hash`
+  (`<sofia_hash>`)** — as duas representações da senha correta são válidas. `sofia_hash`
   **não** está quebrado.
 
 URL principal que a integração gera (e que funciona):
 ```
-rtsp://192.168.16.10:554/user=admin&password=W6xpk6c9&channel=5&stream=0.sdp
+rtsp://192.168.16.10:554/user=admin&password=<sofia_hash>&channel=5&stream=0.sdp
 ```
 
 ### 2.2 A conexão DVRIP está estável (NÃO há loop de reconexão)
@@ -80,8 +80,8 @@ HEVC; o navegador recusa; o card cai no still-image proxy (snapshot ~1fps).
 
 ### Confirmação visual sugerida (gargalo é só o navegador)
 ```bash
-vlc "rtsp://192.168.16.10:554/user=admin&password=W6xpk6c9&channel=2&stream=0.sdp"
-mpv "rtsp://192.168.16.10:554/user=admin&password=W6xpk6c9&channel=2&stream=0.sdp"
+vlc "rtsp://192.168.16.10:554/user=admin&password=<sofia_hash>&channel=2&stream=0.sdp"
+mpv "rtsp://192.168.16.10:554/user=admin&password=<sofia_hash>&channel=2&stream=0.sdp"
 ```
 Toca liso, nativo, com áudio → prova que é exclusivamente o navegador + HEVC.
 
@@ -117,7 +117,7 @@ Mantém gravação em H.265; gasta CPU do host; funciona em qualquer navegador.
    ```yaml
    streams:
      hvr_ch5:
-       - rtsp://192.168.16.10:554/user=admin&password=W6xpk6c9&channel=5&stream=1.sdp
+       - rtsp://192.168.16.10:554/user=admin&password=<sofia_hash>&channel=5&stream=1.sdp
        - ffmpeg:hvr_ch5#video=h264#audio=copy
    ```
    Com HW (VAAPI/QSV/NVENC): `ffmpeg:hvr_ch5#video=h264#hardware`.
