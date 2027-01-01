@@ -124,6 +124,7 @@ class XMEyeCoordinator:
         # device again until the entry is reloaded: repeated bad logins can
         # lock the account on the DVR.
         self.auth_failed = False
+        self._setting_up = False
         self._command_lock = asyncio.Lock()
         # Set once the first connection attempt fetched its data or failed.
         self._initial_data_ready = asyncio.Event()
@@ -149,6 +150,9 @@ class XMEyeCoordinator:
     # ------------------------------------------------------------------
 
     async def async_setup(self) -> None:
+        # A login rejection during setup is reported via ConfigEntryAuthFailed
+        # below, which already starts the reauth flow.
+        self._setting_up = True
         # Log in first: the HTTP channel probe below sends the credentials once
         # per channel, which must not happen if the device rejects them.
         self._task = self.hass.async_create_background_task(
@@ -194,6 +198,7 @@ class XMEyeCoordinator:
             self._async_recheck_channels,
             _CHANNEL_RECHECK_INTERVAL,
         )
+        self._setting_up = False
 
     def _cancel_periodic_tasks(self) -> None:
         if self._unsub_channel_check:
@@ -219,7 +224,8 @@ class XMEyeCoordinator:
             self._task.cancel()
         self.connected = False
         self._notify_listeners()
-        self.entry.async_start_reauth(self.hass)
+        if not self._setting_up:
+            self.entry.async_start_reauth(self.hass)
 
     async def async_shutdown(self) -> None:
         for unsub in self._clear_unsubs.values():
