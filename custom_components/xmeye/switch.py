@@ -67,12 +67,8 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     coordinator: XMEyeCoordinator = entry.runtime_data
-    # Populate the control caches so detection switches can be capability-gated.
-    try:
-        await coordinator.async_refresh_controls()
-    except Exception:
-        _LOGGER.debug("Could not pre-fetch controls for switches", exc_info=True)
-
+    # Detection switches are capability-gated from the control caches, which
+    # the coordinator populates during initial setup (before platforms load).
     entities: list[XMEyeSwitch] = []
     for ch in sorted(coordinator.connected_channels):
         entities.extend(_switches_for_channel(coordinator, ch))
@@ -155,4 +151,7 @@ class XMEyeSwitch(XMEyeEntity, SwitchEntity, RestoreEntity):
             last = await self.async_get_last_state()
             if last is not None and last.state == "on":
                 self._coordinator.private_channels.add(self._channel)
+                # Camera entities were initialized before this restore ran;
+                # refresh them so availability/WebRTC providers follow privacy.
+                self._coordinator.notify_listeners()
                 self.async_write_ha_state()

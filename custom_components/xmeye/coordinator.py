@@ -13,6 +13,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_PORT, CONF_USERNAME
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
@@ -47,6 +48,10 @@ _LOGGER = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 _CHANNEL_RECHECK_INTERVAL = timedelta(minutes=5)
+
+# How long platform setup waits for the first login's data fetches so entities
+# register a complete DeviceInfo (serial/firmware/model) in the device registry.
+_INITIAL_DATA_TIMEOUT = 5.0
 
 # Event types whose Stop is debounced. Discrete/physical events are excluded.
 _DEBOUNCED_EVENTS = {"MotionDetect", "CrossLineDetection", "PEAAlarm"}
@@ -116,6 +121,8 @@ class XMEyeCoordinator:
         self._listeners: list[Callable[[], None]] = []
         self._task: asyncio.Task | None = None
         self._command_lock = asyncio.Lock()
+        # Set once the persistent connection finished its initial data fetches.
+        self._initial_data_ready = asyncio.Event()
         self._unsub_refresh: Callable[[], None] | None = None
         self._unsub_channel_check: Callable[[], None] | None = None
         # Pending debounce timers: (channel, event_type) → unsub callable
@@ -148,6 +155,20 @@ class XMEyeCoordinator:
             name=f"xmeye_{self.entry.entry_id}",
             eager_start=True,
         )
+        # Platform setup runs right after this returns and snapshots the
+        # coordinator's caches into the device registry and entity layout.
+        # Waiting briefly for the first login's fetches avoids creating the
+        # device without serial/firmware on slower links. Offline devices fall
+        # through after the timeout; later fetches sync the registry.
+        try:
+            async with asyncio.timeout(_INITIAL_DATA_TIMEOUT):
+                await self._initial_data_ready.wait()
+        except TimeoutError:
+            _LOGGER.debug(
+                "Initial data not ready for %s after %.0fs — continuing setup",
+                self.entry.data[CONF_HOST],
+                _INITIAL_DATA_TIMEOUT,
+            )
         interval = int(self.entry.options.get(
             CONF_STORAGE_REFRESH_INTERVAL, DEFAULT_STORAGE_REFRESH_INTERVAL
         ))
@@ -222,6 +243,10 @@ class XMEyeCoordinator:
             except Exception:
                 _LOGGER.exception("Error in listener callback")
 
+    def notify_listeners(self) -> None:
+        """Notify entities after an out-of-band state change (e.g. privacy restore)."""
+        self._notify_listeners()
+
     # ------------------------------------------------------------------
     # Command execution (short-lived secondary connection)
     # ------------------------------------------------------------------
@@ -260,10 +285,6 @@ class XMEyeCoordinator:
     # ------------------------------------------------------------------
     # Per-channel controls (detection / recording / privacy)
     # ------------------------------------------------------------------
-
-    async def async_refresh_controls(self) -> None:
-        """Populate the control caches via a short-lived connection (used at setup)."""
-        await self.async_run_command(self._fetch_controls)
 
     async def _fetch_controls(self, client: XMEyeClient) -> None:
         """Fetch detection/recording state + capabilities (on the persistent socket).
@@ -448,7 +469,9 @@ class XMEyeCoordinator:
             )
 
         for ch, ok in zip(sorted(unchecked), results, strict=False):
-            if ok is True:
+            # An alarm event may have confirmed this channel while the HTTP
+            # probes were in flight; only announce genuinely new channels.
+            if ok is True and ch not in self.connected_channels:
                 self.connected_channels.add(ch)
                 _LOGGER.debug("New camera detected on channel %d", ch + 1)
                 async_dispatcher_send(
@@ -606,13 +629,18 @@ class XMEyeCoordinator:
                 self.device_type = login_info.device_type
 
             # Fetch device info and storage before entering the alarm loop
-            await self._fetch_device_info_direct(client)
-            await self._fetch_storage(client)
-            await self._fetch_channel_titles_direct(client)
             try:
-                await self._fetch_controls(client)
-            except Exception:
-                _LOGGER.debug("Could not fetch per-channel controls", exc_info=True)
+                await self._fetch_device_info_direct(client)
+                await self._fetch_storage(client)
+                await self._fetch_channel_titles_direct(client)
+                try:
+                    await self._fetch_controls(client)
+                except Exception:
+                    _LOGGER.debug("Could not fetch per-channel controls", exc_info=True)
+            finally:
+                # Release platform setup even if a fetch raised; offline devices
+                # simply time out in async_setup and sync on a later reconnect.
+                self._initial_data_ready.set()
 
             if not self.connected:
                 _LOGGER.info(
@@ -669,20 +697,59 @@ class XMEyeCoordinator:
             return  # keep any previously cached values on transient failure
 
         # Model: hardware code + configured name, e.g. "NBD80X16S-KL (LocalHost)".
+        # A transient SystemInfo failure leaves only MachineName ("LocalHost");
+        # keep the previously known hardware-qualified model in that case.
+        previous = self.device_info_cache
         hardware = info.get("HardWare")
         machine = general.get("MachineName")
-        if hardware and machine:
-            model = f"{hardware} ({machine})"
+        if hardware:
+            model = f"{hardware} ({machine})" if machine else hardware
+        elif machine and not previous.get("model"):
+            model = machine
         else:
-            model = hardware or machine or self.device_type
+            model = previous.get("model") or self.device_type
 
+        # Merge per field: never wipe a known value when only one query worked
+        # (e.g. SystemInfo timed out but General answered, or vice versa).
+        firmware = (
+            info.get("SoftWareVersion") or info.get("Version")
+            or general.get("Firmware") or general.get("Version")
+            or previous.get("firmware")
+        )
+        serial = (
+            info.get("SerialNo") or info.get("Serial")
+            or general.get("SerialNo") or general.get("Serial")
+            or previous.get("serial")
+        )
         self.device_info_cache = {
-            "firmware": (info.get("SoftWareVersion") or info.get("Version")
-                         or general.get("Firmware") or general.get("Version")),
-            "serial": (info.get("SerialNo") or info.get("Serial")
-                       or general.get("SerialNo") or general.get("Serial")),
+            "firmware": firmware,
+            "serial": serial,
             "model": model,
         }
+        self._sync_device_registry()
+
+    def _sync_device_registry(self) -> None:
+        """Push a later device_info_cache update into HA's device registry.
+
+        Entities only write DeviceInfo when they are added; a fetch that
+        succeeds after setup (slow device, reconnect, device offline at boot)
+        would otherwise never reach the device page.
+        """
+        registry = dr.async_get(self.hass)
+        device = registry.async_get_device(
+            identifiers={(DOMAIN, self.entry.entry_id)}
+        )
+        if device is None:
+            return
+        changes: dict[str, str] = {}
+        if model := self.device_info_cache.get("model"):
+            changes["model"] = model
+        if firmware := self.device_info_cache.get("firmware"):
+            changes["sw_version"] = firmware
+        if serial := self.device_info_cache.get("serial"):
+            changes["serial_number"] = serial
+        if changes:
+            registry.async_update_device(device.id, **changes)
 
     async def _fetch_channel_titles_direct(self, client: XMEyeClient) -> None:
         """Fetch channel titles (cmd 1048) using the already-logged-in alarm client."""

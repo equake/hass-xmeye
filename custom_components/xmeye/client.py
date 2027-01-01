@@ -140,15 +140,15 @@ class XMEyeClient:
         return self._login_info
 
     async def subscribe_alarms(self) -> None:
-        """Send alarm subscription request (cmd 1500)."""
+        """Send alarm subscription request (cmd 1500).
+
+        The ACK is deliberately not awaited: some devices do not answer at all
+        and others may push a 1504 alarm before/without the ACK. Consuming the
+        next packet here could swallow a real alarm event; read_events() skips
+        any non-1504 packet (including the ACK) instead.
+        """
         body = {"Name": "", "SessionID": f"0x{self._session_id:08X}"}
         await self._send(MSG_ALARM_SUBSCRIBE, body)
-        try:
-            _, resp = await asyncio.wait_for(self._recv(), timeout=5.0)
-            _LOGGER.debug("Alarm subscribe response: %s", resp)
-        except TimeoutError:
-            # Some devices do not acknowledge the subscription
-            _LOGGER.debug("No alarm subscribe response (device may still push events)")
 
     async def keepalive(self) -> None:
         """Send a keepalive packet to maintain the session."""

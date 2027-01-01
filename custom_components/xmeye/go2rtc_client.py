@@ -68,19 +68,41 @@ class Go2RTCClient:
         self._base_url: str | None = None
         self._retry_after = 0.0
         self._lock = asyncio.Lock()
+        # One lock per stream name so concurrent stream_source()/probe calls
+        # cannot interleave their check-then-PUT against the same stream.
+        self._stream_locks: dict[str, asyncio.Lock] = {}
+
+    def _stream_lock_for(self, name: str) -> asyncio.Lock:
+        lock = self._stream_locks.get(name)
+        if lock is None:
+            lock = self._stream_locks[name] = asyncio.Lock()
+        return lock
 
     # ------------------------------------------------------------------
     # Endpoint resolution
     # ------------------------------------------------------------------
 
+    def _has_live_session(self) -> bool:
+        return (
+            self._base_url is not None
+            and self._session is not None
+            and not self._session.closed
+        )
+
     async def _ensure(self) -> str | None:
         """Return a usable base URL, or None if go2rtc is unreachable."""
-        if self._base_url is not None:
+        if self._has_live_session():
             return self._base_url
+        if self._base_url is not None:
+            # Endpoint cached but the session is gone (e.g. the go2rtc
+            # integration reloaded and replaced its ClientSession).
+            self._base_url = None
+            self._session = None
+            self._owns_session = False
         if time.monotonic() < self._retry_after:
             return None
         async with self._lock:
-            if self._base_url is not None:
+            if self._has_live_session():
                 return self._base_url
             if self._adopt_ha_client():
                 return self._base_url
@@ -111,7 +133,11 @@ class Go2RTCClient:
 
     async def _probe_ports(self) -> str | None:
         """Fallback: scan localhost for a go2rtc that HA does not manage."""
-        if self._session is None or not self._owns_session:
+        if (
+            self._session is None
+            or self._session.closed
+            or not self._owns_session
+        ):
             self._session = aiohttp.ClientSession()
             self._owns_session = True
         for port in GO2RTC_PORTS:
@@ -147,12 +173,13 @@ class Go2RTCClient:
         correct; the PUT only happens when it is missing or was rewritten by
         somebody else. Returns True when the stream is in the desired state.
         """
-        base = await self._ensure()
-        if base is None or self._session is None:
-            return False
-        if await self._stream_has_sources(base, name, sources):
-            return True
-        return await self._put_stream(base, name, sources)
+        async with self._stream_lock_for(name):
+            base = await self._ensure()
+            if base is None or self._session is None:
+                return False
+            if await self._stream_has_sources(base, name, sources):
+                return True
+            return await self._put_stream(base, name, sources)
 
     async def _stream_has_sources(
         self, base: str, name: str, sources: list[str]
@@ -220,20 +247,23 @@ class Go2RTCClient:
         (``internal/streams/api.go``), so getting this wrong is a no-op that
         reports success. Hence the empty-name guard.
         """
-        base = await self._ensure()
-        if base is None or self._session is None or not name:
+        if not name:
             return False
-        try:
-            async with self._session.delete(
-                f"{base}{GO2RTC_STREAMS_PATH}", params={"src": name}, timeout=_TIMEOUT
-            ) as resp:
-                ok = resp.status < 300
-                if ok:
-                    _LOGGER.debug("go2rtc stream unregistered: name=%s", name)
-                return ok
-        except (TimeoutError, aiohttp.ClientError, OSError) as err:
-            _LOGGER.debug("go2rtc unregister failed for %s: %s", name, err)
-            return False
+        async with self._stream_lock_for(name):
+            base = await self._ensure()
+            if base is None or self._session is None:
+                return False
+            try:
+                async with self._session.delete(
+                    f"{base}{GO2RTC_STREAMS_PATH}", params={"src": name}, timeout=_TIMEOUT
+                ) as resp:
+                    ok = resp.status < 300
+                    if ok:
+                        _LOGGER.debug("go2rtc stream unregistered: name=%s", name)
+                    return ok
+            except (TimeoutError, aiohttp.ClientError, OSError) as err:
+                _LOGGER.debug("go2rtc unregister failed for %s: %s", name, err)
+                return False
 
     async def close(self) -> None:
         """Release the session if we own it. Idempotent."""
@@ -242,3 +272,4 @@ class Go2RTCClient:
         self._session = None
         self._owns_session = False
         self._base_url = None
+        self._stream_locks.clear()

@@ -401,6 +401,10 @@ class XMEyeCamera(XMEyeEntity, Camera):
         # Locks prevent concurrent probes if HA calls us before the background task finishes.
         self._snapshot_lock = asyncio.Lock()
         self._stream_lock = asyncio.Lock()
+        # Startup probe task; cancelled on entity removal so it cannot touch
+        # go2rtc or coordinator state after the entity is gone.
+        self._probe_task: asyncio.Task | None = None
+        self._removed = False
 
     @property
     def _channel_title(self) -> str:
@@ -442,12 +446,20 @@ class XMEyeCamera(XMEyeEntity, Camera):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        self.hass.async_create_background_task(
+        self._probe_task = self.hass.async_create_background_task(
             self._probe_urls(),
             name=f"xmeye_probe_{self._attr_unique_id}",
         )
 
     async def async_will_remove_from_hass(self) -> None:
+        self._removed = True
+        if self._probe_task is not None:
+            self._probe_task.cancel()
+            try:
+                await self._probe_task
+            except asyncio.CancelledError:
+                pass
+            self._probe_task = None
         await super().async_will_remove_from_hass()
         await self._drop_go2rtc_stream()
 
@@ -493,7 +505,11 @@ class XMEyeCamera(XMEyeEntity, Camera):
             self._find_snapshot_path(session, auth),
             self._find_stream_url(),
         )
+        if self._removed:
+            return
         await self._maybe_register_go2rtc()
+        if self._removed:
+            return
         # HA decided whether to attach a WebRTC provider back in
         # async_internal_added_to_hass, before any of the above had run, and
         # it only re-evaluates on its own when a provider registers or the
@@ -525,6 +541,8 @@ class XMEyeCamera(XMEyeEntity, Camera):
             self._channel + 1,
             int(options.get(CONF_TRANSCODE_BITRATE, DEFAULT_TRANSCODE_BITRATE)),
         )
+        if self._removed:
+            return
         if not await self._ensure_go2rtc_stream(self._stream_url):
             _LOGGER.debug(
                 "ch%d H.265 but go2rtc is not usable — live view will only work "
@@ -559,6 +577,8 @@ class XMEyeCamera(XMEyeEntity, Camera):
         method sits on the hot path (every WebRTC offer, every snapshot) and
         must not issue HTTP just to discover it has nothing to do.
         """
+        if self._removed:
+            return False
         options = self._coordinator.entry.options
         if not options.get(CONF_TRANSCODE_H265, DEFAULT_TRANSCODE_H265):
             return False
@@ -578,6 +598,15 @@ class XMEyeCamera(XMEyeEntity, Camera):
                 _LOGGER.debug(
                     "ch%d go2rtc registration raised", self._channel + 1, exc_info=True
                 )
+        if self._removed:
+            # Registration raced with entity removal: undo it so no orphan
+            # stream stays behind in go2rtc.
+            if ok and client is not None:
+                try:
+                    await client.unregister_stream(identifier)
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug("go2rtc unregister failed for %s", identifier)
+            return False
         if ok:
             self._go2rtc_stream_name = identifier
         # Keep the device-wide advisory in step: go2rtc coming or going flips
