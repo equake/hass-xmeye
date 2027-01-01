@@ -448,6 +448,8 @@ class XMEyeCoordinator:
         channel: int,
     ) -> bool:
         """Return True if a real JPEG frame is served for this channel."""
+        if self.auth_failed:
+            return False
         ch1 = channel + 1
         url = (
             f"http://{host}/webcapture.jpg"
@@ -498,6 +500,8 @@ class XMEyeCoordinator:
 
     async def _async_recheck_channels(self, _now: object = None) -> None:
         """Periodically probe channels not yet confirmed, dispatch signal for new ones."""
+        if self.auth_failed:
+            return
         unchecked = sorted(set(range(self.channel_count)) - self.connected_channels)
         if not unchecked:
             return
@@ -512,6 +516,8 @@ class XMEyeCoordinator:
                 return_exceptions=True,
             )
 
+        if self.auth_failed:
+            return
         for ch, ok in zip(unchecked, results, strict=False):
             # An alarm event may have confirmed this channel while the HTTP
             # probes were in flight; only announce genuinely new channels.
